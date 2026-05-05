@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Godot;
 
@@ -9,6 +10,7 @@ namespace twodog;
 
 public class Engine(string project, string? path = null, params string[] args) : IDisposable
 {
+    private const string GodotSharpGameInitFuncEnvVar = "GODOTSHARP_GAME_INIT_FUNC";
     private static IntPtr _godotInstancePtr = IntPtr.Zero;
 
     // .NET's Environment.SetEnvironmentVariable does not propagate to native getenv()
@@ -41,13 +43,11 @@ public class Engine(string project, string? path = null, params string[] args) :
             var assemblyDir = Path.GetDirectoryName(typeof(Engine).Assembly.Location);
             if (assemblyDir != null && File.Exists(Path.Combine(assemblyDir, "GodotPlugins.dll")))
             {
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ||
-                    RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                    setenv("GODOTSHARP_DIR", assemblyDir, 1);
-                else
-                    System.Environment.SetEnvironmentVariable("GODOTSHARP_DIR", assemblyDir);
+                SetEnvironmentVariableForNativeHost("GODOTSHARP_DIR", assemblyDir);
             }
         }
+
+        ConfigureGodotPluginsInitializer();
 
         Console.WriteLine("Starting Godot instance...");
 
@@ -95,6 +95,50 @@ public class Engine(string project, string? path = null, params string[] args) :
         LibGodot.libgodot_destroy_godot_instance(_godotInstancePtr);
         Console.WriteLine($"{nameof(Engine)}: Godot instance destroyed.");
         _godotInstancePtr = IntPtr.MinValue;
+    }
+
+    private static void ConfigureGodotPluginsInitializer()
+    {
+        if (!string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable(GodotSharpGameInitFuncEnvVar)))
+            return;
+
+        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type? type;
+            try
+            {
+                type = assembly.GetType("GodotPlugins.Game.Main", throwOnError: false);
+            }
+            catch
+            {
+                continue;
+            }
+
+            var method = type?.GetMethod(
+                "InitializeFromGameProject",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (method == null)
+                continue;
+
+            RuntimeHelpers.PrepareMethod(method.MethodHandle);
+            var functionPointer = method.MethodHandle.GetFunctionPointer();
+            if (functionPointer == IntPtr.Zero)
+                continue;
+
+            SetEnvironmentVariableForNativeHost(
+                GodotSharpGameInitFuncEnvVar,
+                "0x" + functionPointer.ToString("x"));
+            return;
+        }
+    }
+
+    private static void SetEnvironmentVariableForNativeHost(string name, string value)
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ||
+            RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            setenv(name, value, 1);
+        else
+            System.Environment.SetEnvironmentVariable(name, value);
     }
 
     /// <summary>
