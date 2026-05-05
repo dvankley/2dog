@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+
+SIDECAR_PATH = Path("godot/bin/.2dog-build-config.json")
 
 if sys.platform == "win32":
     os.system("chcp 65001 > NUL")
@@ -141,6 +146,175 @@ def get_platform_config(platform_override: str | None = None, arch_override: str
     sys.exit(1)
 
 
+def _read_sidecar() -> dict:
+    if not SIDECAR_PATH.exists():
+        return {}
+    try:
+        return json.loads(SIDECAR_PATH.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_sidecar_key(key: str, value) -> None:
+    data = _read_sidecar()
+    data[key] = value
+    SIDECAR_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SIDECAR_PATH.write_text(json.dumps(data, indent=2, sort_keys=True))
+
+
+def _editor_flags(args, pc: "PlatformConfig") -> dict:
+    return {
+        "platform": pc.godot_platform,
+        "arch": pc.godot_arch,
+        "dev_build": args.dev_build,
+        "scu_build": args.scu_build,
+        "precision": args.precision,
+    }
+
+
+def _libgodot_flags(target: str, args, pc: "PlatformConfig") -> dict:
+    use_dev_build = "no" if target == "template_release" else args.dev_build
+    return {
+        "platform": pc.godot_platform,
+        "arch": pc.godot_arch,
+        "target": target,
+        "dev_build": use_dev_build,
+        "scu_build": args.scu_build,
+        "precision": args.precision,
+        "debug_symbols": args.debug_symbols,
+    }
+
+
+def _glue_flags(args) -> dict:
+    return {"precision": args.precision}
+
+
+def _editor_artifact_exists(pc: "PlatformConfig") -> bool:
+    ext = ".exe" if pc.godot_platform == "windows" else ""
+    pattern = f"godot.{pc.godot_platform}.editor*.{pc.godot_arch}*.executable.mono{ext}"
+    return any(Path("godot/bin").glob(pattern))
+
+
+def _libgodot_artifact_exists(target: str, pc: "PlatformConfig") -> bool:
+    pattern = (
+        f"{pc.lib_prefix}.{pc.godot_platform}.{target}*.{pc.godot_arch}*"
+        f".shared_library.mono{pc.lib_extension}"
+    )
+    return any(Path("godot/bin").glob(pattern))
+
+
+def _glue_artifacts_exist() -> bool:
+    tools_nupkgs = list(Path("godot/bin/GodotSharp/Tools/nupkgs").glob("*.nupkg"))
+    feed_nupkgs = list(Path("godot/bin/packages").glob("*.nupkg"))
+    return bool(tools_nupkgs) and bool(feed_nupkgs)
+
+
+def _should_skip(sidecar_key: str, expected_flags: dict, artifacts_ok: bool) -> bool:
+    stored = _read_sidecar().get(sidecar_key)
+    return stored == expected_flags and artifacts_ok
+
+
+def _remove_path(path: Path) -> bool:
+    """Remove a file or directory (handles symlinks). Returns True if anything was removed."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return True
+    if path.is_dir():
+        shutil.rmtree(path)
+        return True
+    return False
+
+
+def _remove_matching(directory: Path, pattern: str) -> list[Path]:
+    """Remove all glob-matching entries under directory (non-recursive). Returns paths removed."""
+    if not directory.exists():
+        return []
+    removed: list[Path] = []
+    for path in directory.glob(pattern):
+        if _remove_path(path):
+            removed.append(path)
+    return removed
+
+
+def _drop_sidecar_key(key: str) -> None:
+    data = _read_sidecar()
+    if key in data:
+        del data[key]
+        if data:
+            SIDECAR_PATH.write_text(json.dumps(data, indent=2, sort_keys=True))
+        else:
+            SIDECAR_PATH.unlink(missing_ok=True)
+
+
+def _clean_editor(pc: "PlatformConfig") -> None:
+    """Remove the editor binary(ies) we'd otherwise build."""
+    ext = ".exe" if pc.godot_platform == "windows" else ""
+    pattern = f"godot.{pc.godot_platform}.editor*.{pc.godot_arch}*.executable.mono{ext}"
+    removed = _remove_matching(Path("godot/bin"), pattern)
+    # Also remove debug-symbol bundles produced alongside (.dSYM on macOS, etc.)
+    removed += _remove_matching(Path("godot/bin"), pattern + ".dSYM")
+    removed += _remove_matching(Path("godot/bin"), pattern + ".debug")
+    _drop_sidecar_key("editor")
+    if removed:
+        console.print(f"[dim]  cleaned {len(removed)} editor artifact(s)[/dim]")
+
+
+def _clean_libgodot(target: str, pc: "PlatformConfig") -> None:
+    """Remove the libgodot shared library for a single target."""
+    pattern = (
+        f"{pc.lib_prefix}.{pc.godot_platform}.{target}*.{pc.godot_arch}*"
+        f".shared_library.mono{pc.lib_extension}"
+    )
+    removed = _remove_matching(Path("godot/bin"), pattern)
+    removed += _remove_matching(Path("godot/bin"), pattern + ".dSYM")
+    removed += _remove_matching(Path("godot/bin"), pattern + ".debug")
+    # Remove this target's entry from the libgodot sidecar dict
+    data = _read_sidecar()
+    libgodot = data.get("libgodot")
+    if isinstance(libgodot, dict) and target in libgodot:
+        del libgodot[target]
+        if not libgodot:
+            del data["libgodot"]
+        if data:
+            SIDECAR_PATH.write_text(json.dumps(data, indent=2, sort_keys=True))
+        else:
+            SIDECAR_PATH.unlink(missing_ok=True)
+    if removed:
+        console.print(f"[dim]  cleaned {len(removed)} libgodot ({target}) artifact(s)[/dim]")
+
+
+def _clean_glue() -> None:
+    """Remove generated mono glue, GodotSharp assemblies, and the local NuGet feeds.
+
+    Note: we do NOT remove godot/modules/mono/glue/*.gen.* files, because the glue
+    step regenerates them anyway and they're tracked under the godot submodule.
+    """
+    targets = [
+        Path("godot/bin/GodotSharp"),
+        Path("godot/bin/packages"),
+    ]
+    n_removed = 0
+    for path in targets:
+        if _remove_path(path):
+            n_removed += 1
+    _drop_sidecar_key("glue")
+    if n_removed:
+        console.print(f"[dim]  cleaned {n_removed} glue/assembly directory(ies)[/dim]")
+
+
+def _log_skip(step: str) -> None:
+    total_elapsed = time.time() - global_start_time
+    mins, secs = divmod(int(total_elapsed), 60)
+    console.print(
+        f"[bold green]✓[/bold green] Using existing {step} "
+        f"[dim cyan]({mins:02d}:{secs:02d})[/dim cyan]"
+    )
+
+
+def _log_would_build(step: str) -> None:
+    console.print(f"[bold yellow]![/bold yellow] Would rebuild: {step}")
+
+
 def parse_arguments():
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -170,6 +344,13 @@ def parse_arguments():
         default="yes",
         help="Enable Single Compilation Unit build",
     )
+    parser.add_argument(
+        "--precision",
+        type=str,
+        choices=["single", "double"],
+        default="single",
+        help="Floating-point precision for real_t (must match across native lib and C# assemblies)",
+    )
 
     # Build steps control
     parser.add_argument(
@@ -188,6 +369,29 @@ def parse_arguments():
         "--no-glue",
         action="store_true",
         help="Skip generating Mono glue",
+    )
+
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild all steps even if artifacts exist with matching flags",
+    )
+
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help=(
+            "Remove built artifacts before each step (respects --no-* flags). "
+            "Editor binary, libgodot shared libraries, GodotSharp/, packages/, "
+            "and matching sidecar entries are deleted; intermediate scons "
+            "objects in godot/bin/obj/ are left intact."
+        ),
+    )
+
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Only check artifacts against sidecar, don't build. Exit non-zero if any step would rebuild.",
     )
 
     # Platform/architecture overrides for CI
@@ -310,19 +514,35 @@ def show_build_config(args, platform_config: PlatformConfig):
     table.add_row("Debug Symbols (separate)", args.debug_symbols)
     table.add_row("SCU Build", args.scu_build)
     table.add_row("Dev Build", args.dev_build)
+    table.add_row("Precision", args.precision)
 
     # Build steps
     table.add_row("─" * 30, "─" * 11)
     table.add_row("Skip Editor Build", "Yes" if args.no_editor else "No")
     table.add_row("Skip Glue Generation", "Yes" if args.no_glue else "No")
     table.add_row("Skip Library Build", "Yes" if args.no_library else "No")
+    table.add_row("Force Rebuild", "Yes" if args.force else "No")
+    table.add_row("Clean Before Build", "Yes" if args.clean else "No")
+    table.add_row("Verify Only", "Yes" if args.verify else "No")
 
     console.print(table)
     console.print()
 
 
-def build_editor(args, platform_config: PlatformConfig):
-    """Build Godot executable."""
+def build_editor(args, platform_config: PlatformConfig) -> bool:
+    """Build Godot executable. Returns True if build ran, False if skipped."""
+    flags = _editor_flags(args, platform_config)
+    if args.clean and not args.verify:
+        _clean_editor(platform_config)
+    if not args.force and _should_skip(
+        "editor", flags, _editor_artifact_exists(platform_config)
+    ):
+        _log_skip("editor")
+        return False
+    if args.verify:
+        _log_would_build("editor")
+        return True
+
     console.print("\n[bold yellow]┌── Building Godot Editor ──┐[/bold yellow]")
     task_desc = "Building Godot Editor (with mono)"
     cmd = [
@@ -335,29 +555,53 @@ def build_editor(args, platform_config: PlatformConfig):
         "d3d12=no",
         f"dev_build={args.dev_build}",
         f"scu_build={args.scu_build}",
+        f"precision={args.precision}",
         "debug_symbols=true",
         "separate_debug_symbols=true",
     ]
     if args.cache_path:
         cmd.append(f"cache_path={args.cache_path}")
     run_with_live_output(cmd, cwd="godot", description=task_desc)
+    _write_sidecar_key("editor", flags)
+    return True
 
 
-def build_libgodot(args, platform_config: PlatformConfig):
-    """Build the libgodot library."""
-    console.print("\n[bold yellow]┌── Building libgodot ──┐[/bold yellow]")
-
+def build_libgodot(args, platform_config: PlatformConfig) -> bool:
+    """Build the libgodot library. Returns True if any target was built."""
     # Determine which targets to build
     if args.target == "all":
         targets = ["template_release", "template_debug", "editor"]
     else:
         targets = [args.target]
 
-    for target in targets:
-        # template_release should never be a dev build (for optimized release binaries)
-        # editor target uses the configurable dev_build setting
-        use_dev_build = "no" if target == "template_release" else args.dev_build
+    sidecar = _read_sidecar()
+    stored_libgodot = sidecar.get("libgodot", {}) if isinstance(sidecar.get("libgodot"), dict) else {}
+    any_built = False
+    header_printed = False
 
+    for target in targets:
+        flags = _libgodot_flags(target, args, platform_config)
+        if args.clean and not args.verify:
+            _clean_libgodot(target, platform_config)
+            # Sidecar may have been rewritten by the clean; refresh.
+            stored_libgodot = _read_sidecar().get("libgodot", {}) or {}
+            if not isinstance(stored_libgodot, dict):
+                stored_libgodot = {}
+        artifacts_ok = _libgodot_artifact_exists(target, platform_config)
+        skip = not args.force and stored_libgodot.get(target) == flags and artifacts_ok
+        if skip:
+            _log_skip(f"libgodot ({target})")
+            continue
+        if args.verify:
+            _log_would_build(f"libgodot ({target})")
+            any_built = True
+            continue
+
+        if not header_printed:
+            console.print("\n[bold yellow]┌── Building libgodot ──┐[/bold yellow]")
+            header_printed = True
+
+        use_dev_build = flags["dev_build"]
         task_desc = (
             "Building libgodot ("  # noqa: W503
             f"target={target}, platform={platform_config.godot_platform}, "
@@ -375,6 +619,7 @@ def build_libgodot(args, platform_config: PlatformConfig):
             "extra_suffix=shared_library",
             f"dev_build={use_dev_build}",
             f"scu_build={args.scu_build}",
+            f"precision={args.precision}",
             f"debug_symbols={args.debug_symbols}",
             f"separate_debug_symbols={args.debug_symbols}",
             # Allow --path override at runtime (needed for libgodot to load projects)
@@ -384,9 +629,25 @@ def build_libgodot(args, platform_config: PlatformConfig):
             cmd.append(f"cache_path={args.cache_path}")
         run_with_live_output(cmd, cwd="godot", description=task_desc)
 
+        stored_libgodot[target] = flags
+        _write_sidecar_key("libgodot", stored_libgodot)
+        any_built = True
 
-def generate_glue(platform_config: PlatformConfig):
-    """Generate Mono glue files."""
+    return any_built
+
+
+def generate_glue(args, platform_config: PlatformConfig) -> bool:
+    """Generate Mono glue files. Returns True if generation ran."""
+    flags = _glue_flags(args)
+    if args.clean and not args.verify:
+        _clean_glue()
+    if not args.force and _should_skip("glue", flags, _glue_artifacts_exist()):
+        _log_skip("glue + assemblies")
+        return False
+    if args.verify:
+        _log_would_build("glue + assemblies")
+        return True
+
     console.print("\n[bold yellow]┌── Generating Mono Glue ──┐[/bold yellow]")
 
     task_desc = "Creating NuGet packages directory"
@@ -421,10 +682,16 @@ def generate_glue(platform_config: PlatformConfig):
             "./bin",
             "--push-nupkgs-local",
             "./bin/packages",
+            "--precision",
+            args.precision,
         ],
         cwd="godot",
         description=task_desc,
     )
+
+    _write_sidecar_key("glue", flags)
+    return True
+
 
 def main():
     args = parse_arguments()
@@ -447,14 +714,22 @@ def main():
         )
     )
 
+    any_would_build = False
     if not args.no_editor:
-        build_editor(args, platform_config)
+        any_would_build |= build_editor(args, platform_config)
 
     if not args.no_glue:
-        generate_glue(platform_config)
+        any_would_build |= generate_glue(args, platform_config)
 
     if not args.no_library:
-        build_libgodot(args, platform_config)
+        any_would_build |= build_libgodot(args, platform_config)
+
+    if args.verify:
+        if any_would_build:
+            console.print("\n[bold red]✗ Verify failed:[/bold red] one or more steps would rebuild.")
+            sys.exit(1)
+        console.print("\n[bold green]✓ Verify passed:[/bold green] all artifacts match recorded flags.")
+        sys.exit(0)
 
     # Final success message
     console.print()

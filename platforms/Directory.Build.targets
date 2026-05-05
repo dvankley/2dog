@@ -9,15 +9,31 @@
         <NativeLibPrefix Condition="'$(PlatformOS)' == 'windows'">godot</NativeLibPrefix>
         <NativeLibPrefix Condition="'$(PlatformOS)' != 'windows'">libgodot</NativeLibPrefix>
         <PlatformArch Condition="'$(PlatformArch)' == ''">x86_64</PlatformArch>
-        <NativeLibPath>$(GodotBinDir)$(NativeLibPrefix).$(PlatformOS).$(BuildVariant).$(PlatformArch).shared_library.$(NativeLibExt)</NativeLibPath>
+
+        <!-- scons inserts optional tokens like `.double`, `.dev`, `.llvm` between
+             the variant and arch based on build flags (precision=double,
+             dev_build=yes, etc.). Resolve the filename via a wildcard rather
+             than hard-coding, and compare the result to detect
+             missing/ambiguous builds. Example matches:
+                libgodot.macos.template_debug.arm64.shared_library.dylib
+                libgodot.macos.template_debug.double.arm64.shared_library.dylib
+                libgodot.macos.template_debug.dev.double.arm64.shared_library.dylib -->
+        <_NativeLibDir>$([System.IO.Path]::GetFullPath('$(GodotBinDir)'))</_NativeLibDir>
+        <_NativeLibPattern>$(NativeLibPrefix).$(PlatformOS).$(BuildVariant)*.$(PlatformArch).shared_library.$(NativeLibExt)</_NativeLibPattern>
+        <_NativeLibMatches Condition="Exists('$(_NativeLibDir)')">$([System.IO.Directory]::GetFiles('$(_NativeLibDir)', '$(_NativeLibPattern)'))</_NativeLibMatches>
+
+        <!-- Back-compat alias for external consumers. '' when 0 matches,
+             single path when 1 match, ';'-separated list when 2+ matches
+             (multi-match is caught by _ValidateSingleNativeLib below). -->
+        <NativeLibPath>$(_NativeLibMatches)</NativeLibPath>
 
         <!-- Output library name (always libgodot.<ext>) -->
         <OutputLibName Condition="'$(NativeLibExt)' == 'dll'">libgodot.dll</OutputLibName>
         <OutputLibName Condition="'$(NativeLibExt)' == 'so'">libgodot.so</OutputLibName>
         <OutputLibName Condition="'$(NativeLibExt)' == 'dylib'">libgodot.dylib</OutputLibName>
 
-        <!-- Skip packaging if native library doesn't exist (unless forcing all platforms) -->
-        <IsPackable Condition="'$(ForcePackAllPlatforms)' != 'true' And !Exists('$(NativeLibPath)')">false</IsPackable>
+        <!-- Skip packaging if no native library is present (unless forcing all platforms) -->
+        <IsPackable Condition="'$(ForcePackAllPlatforms)' != 'true' And '$(_NativeLibMatches)' == ''">false</IsPackable>
     </PropertyGroup>
 
     <!-- Meta packages don't have native libraries, so close the conditional PropertyGroup above -->
@@ -25,10 +41,24 @@
         <!-- Meta packages define their own PackageId and IsPackable -->
     </PropertyGroup>
 
-    <!-- Include native library in the package using NuGet runtimes convention -->
+    <!-- Abort if the glob matched more than one native library. Without this,
+         NuGet silently packs both to the same PackagePath and whichever wins is
+         non-deterministic (warning NU5118 emits but pack still succeeds).
+         Most common cause: prior builds with different precision/dev_build
+         flags left stale binaries in godot/bin/. -->
+    <Target Name="_ValidateSingleNativeLib"
+            BeforeTargets="Pack;Build;GenerateNuspec"
+            Condition="'$(PlatformRID)' != '' And '$(IsPackable)' != 'false'">
+        <Error Condition="$(_NativeLibMatches.Contains(';'))"
+               Text="Multiple native libraries matched pattern '$(_NativeLibPattern)' in $(_NativeLibDir) for $(PackageId): $(_NativeLibMatches). Clean godot/bin/ (e.g. `rm godot/bin/libgodot.*`) and rebuild with one flag set, or narrow the glob in platforms/Directory.Build.targets." />
+    </Target>
+
+    <!-- Include native library in the package using NuGet runtimes convention.
+         $(_NativeLibMatches) is ';'-separated; MSBuild treats it as an item list
+         in Include, so a single match packs correctly and a multi-match would
+         hit the error target above before reaching here. -->
     <ItemGroup>
-        <None Include="$(NativeLibPath)"
-              Condition="Exists('$(NativeLibPath)')"
+        <None Include="$(_NativeLibMatches)"
               Pack="true"
               PackagePath="runtimes/$(PlatformRID)/native/$(OutputLibName)"
               Visible="false"
